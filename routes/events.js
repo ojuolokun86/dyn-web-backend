@@ -3,6 +3,7 @@ const router = express.Router();
 const db = require('../config/db');
 const jwt = require('jsonwebtoken');
 const { upload } = require('../config/multer'); // Import upload middleware from separate config
+const { requireAdmin } = require('../middleware/auth');
 const {
   assignPendingEntriesToEvent,
   syncEntriesForContender
@@ -63,16 +64,29 @@ router.get('/all-contenders', async (req, res) => {
     for (const event of events) {
       const { data: contenders, error: contendersError } = await db
         .from('contenders')
-        .select('*')
+        .select('id, name, description, class, country, picture, video, created_at')
         .eq('event_id', event.id)
-        .order('total_points', { ascending: false });
+        .order('created_at', { ascending: true });
 
       if (contendersError) throw contendersError;
 
       if (contenders && contenders.length > 0) {
+        const { data: voteRecords, error: voteRecordsError } = await db
+          .from('contender_vote_records')
+          .select('contender_id')
+          .eq('event_id', event.id);
+
+        if (voteRecordsError) throw voteRecordsError;
+
+        const voteCounts = (voteRecords || []).reduce((counts, vote) => {
+          counts[vote.contender_id] = (counts[vote.contender_id] || 0) + 1;
+          return counts;
+        }, {});
+
         // Add event info to each contender
         const contendersWithEventInfo = contenders.map(contender => ({
           ...contender,
+          total_votes: voteCounts[contender.id] || 0,
           event_name: event.name,
           event_id: event.id,
           event_status: event.status,
@@ -1273,7 +1287,7 @@ router.post('/:id/contenders/:contenderId/points', verifyAdmin, async (req, res)
 });
 
 // Get point records for a contender (to check if point table already awarded)
-router.get('/:id/contenders/:contenderId/point-records', async (req, res) => {
+router.get('/:id/contenders/:contenderId/point-records', requireAdmin, async (req, res) => {
   try {
     const eventId = req.params.id;
     const contenderId = req.params.contenderId;
@@ -1292,8 +1306,71 @@ router.get('/:id/contenders/:contenderId/point-records', async (req, res) => {
   }
 });
 
-// Public event-scoped points breakdown for contender profiles and analytics.
-router.get('/:id/contender-points-breakdown', async (req, res) => {
+// Public event-scoped trophy achievements, without point values.
+router.get('/:id/contenders/:contenderId/trophies', async (req, res) => {
+  try {
+    const { id: eventId, contenderId } = req.params;
+    const { data: contender, error: contenderError } = await db
+      .from('contenders')
+      .select('id, event_id, profile_id, name')
+      .eq('id', contenderId)
+      .eq('event_id', eventId)
+      .maybeSingle();
+    if (contenderError) throw contenderError;
+    if (!contender) return res.status(404).json({ success: false, error: 'Contender not found in this event' });
+
+    const [
+      { data: contenders, error: contendersError },
+      { data: entries, error: entriesError },
+      { data: records, error: recordsError }
+    ] = await Promise.all([
+      db.from('contenders')
+        .select('id, profile_id, name')
+        .eq('event_id', eventId),
+      db.from('hall_of_fame_web')
+        .select('id, league, team_name, season, player_name, profile_id')
+        .eq('event_id', eventId),
+      db.from('contender_point_records')
+        .select('contender_id, hall_of_fame_entry_id')
+        .eq('event_id', eventId)
+        .not('hall_of_fame_entry_id', 'is', null)
+    ]);
+
+    if (contendersError) throw contendersError;
+    if (entriesError) throw entriesError;
+    if (recordsError) throw recordsError;
+
+    const contenderByEntryId = new Map(
+      (records || [])
+        .filter(record => record.hall_of_fame_entry_id)
+        .map(record => [record.hall_of_fame_entry_id, record.contender_id])
+    );
+    const normalizedName = value => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const trophies = (entries || []).filter(entry => {
+      const linkedContenderId = contenderByEntryId.get(entry.id);
+      if (linkedContenderId) return linkedContenderId === contender.id;
+      if (entry.profile_id && contender.profile_id) {
+        return entry.profile_id === contender.profile_id;
+      }
+
+      const matchingContenders = (contenders || []).filter(candidate =>
+        normalizedName(candidate.name) === normalizedName(entry.player_name)
+      );
+      return matchingContenders.length === 1 && matchingContenders[0].id === contender.id;
+    }).map(entry => ({
+      category: entry.league,
+      team_name: entry.team_name,
+      season: entry.season
+    }));
+
+    res.json({ success: true, data: { contender_id: contender.id, trophies } });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Admin-only event points breakdown for analytics and downloadable posters.
+router.get('/:id/contender-points-breakdown', requireAdmin, async (req, res) => {
   try {
     const eventId = req.params.id;
     const { data: event, error: eventError } = await db
@@ -1312,13 +1389,13 @@ router.get('/:id/contender-points-breakdown', async (req, res) => {
       { data: voteTables, error: voteTablesError }
     ] = await Promise.all([
       db.from('contenders')
-        .select('id, name, class, country, event_id')
+        .select('id, name, class, country, picture, event_id')
         .eq('event_id', eventId),
       db.from('contender_point_records')
         .select('contender_id, point_table_id, points_awarded')
         .eq('event_id', eventId),
       db.from('point_tables')
-        .select('id, title')
+        .select('id, title, trophy_category_id')
         .eq('event_id', eventId),
       db.from('contender_vote_records')
         .select('contender_id, vote_table_id, points_awarded')
@@ -1334,27 +1411,29 @@ router.get('/:id/contender-points-breakdown', async (req, res) => {
     if (voteRecordsError) throw voteRecordsError;
     if (voteTablesError) throw voteTablesError;
 
-    const pointTableNames = new Map((pointTables || []).map(table => [table.id, table.title]));
+    const pointTableNames = new Map((pointTables || []).map(table => [table.id, table]));
     const voteTableNumbers = new Map((voteTables || []).map(table => [table.id, table.table_number]));
     const pointsByContender = new Map();
 
-    const addPoints = (contenderId, key, title, type, points) => {
+    const addPoints = (contenderId, key, title, type, points, isTrophy = false) => {
       if (!pointsByContender.has(contenderId)) pointsByContender.set(contenderId, new Map());
       const breakdown = pointsByContender.get(contenderId);
-      if (!breakdown.has(key)) breakdown.set(key, { title, type, points: 0, count: 0 });
+      if (!breakdown.has(key)) breakdown.set(key, { title, type, points: 0, count: 0, is_trophy: isTrophy });
       const item = breakdown.get(key);
       item.points += Number(points) || 0;
       item.count += 1;
     };
 
     for (const record of pointRecords || []) {
-      const title = pointTableNames.get(record.point_table_id) || 'Other points';
+      const pointTable = pointTableNames.get(record.point_table_id);
+      const title = pointTable?.title || 'Other points';
       addPoints(
         record.contender_id,
         `award:${record.point_table_id || title}`,
         title,
         'award',
-        record.points_awarded
+        record.points_awarded,
+        Boolean(pointTable?.trophy_category_id)
       );
     }
 
@@ -1390,7 +1469,7 @@ router.get('/:id/contender-points-breakdown', async (req, res) => {
 });
 
 // Get all point awards for a specific point table in an event
-router.get('/:id/point-table/:pointTableId/awards', async (req, res) => {
+router.get('/:id/point-table/:pointTableId/awards', requireAdmin, async (req, res) => {
   try {
     const eventId = req.params.id;
     const pointTableId = req.params.pointTableId;

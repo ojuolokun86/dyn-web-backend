@@ -4,13 +4,13 @@ Professional-grade admin registration and authentication system for Balloon Dior
 
 ## 🎯 Features
 
-✅ **Admin Registration** - Self-service registration with form validation  
-✅ **Superadmin Approval** - Email-based approval workflow  
-✅ **JWT Authentication** - Secure token-based auth with 24h expiration  
-✅ **Password Security** - bcryptjs hashing with salt rounds  
-✅ **Email Service** - HTML templates for registration, approval, rejection  
-✅ **Supabase Integration** - Cloud PostgreSQL database  
-✅ **Role-Based Access** - Admin and Superadmin roles  
+✅ **Admin Registration** - Self-service registration with form validation
+✅ **Superadmin Approval** - Email-based approval workflow
+✅ **JWT Authentication** - Secure token-based auth with 24h expiration
+✅ **Password Security** - bcryptjs hashing with salt rounds
+✅ **Email Service** - HTML templates for registration, approval, rejection
+✅ **Supabase Integration** - Cloud PostgreSQL database
+✅ **Role-Based Access** - Admin and Superadmin roles
 ✅ **File Upload Support** - Image and media upload with multer
 ✅ **WhatsApp Bot Integration** - Dedicated API endpoints for automated messaging
 ✅ **Error Handling** - Comprehensive error messages and validation
@@ -112,6 +112,26 @@ Verify JWT token validity
 curl http://localhost:5000/api/admin/verify \
   -H "Authorization: Bearer <token>"
 ```
+
+#### POST `/api/admin/poster-background/generations`
+Start an AI-generated decorative poster background. This endpoint is admin-only and rate-limited; it uses AI Horde's anonymous community queue, so generation may be delayed or unavailable. The fixed prompt contains no contender information.
+
+#### GET `/api/admin/poster-background/generations/:id`
+Check generation status and retrieve the finished background image. This endpoint is also admin-only.
+
+#### GET `/api/admin/poster-winner-image/events/:eventId`
+Retrieve the announced event winner and event details. Admin authentication is required.
+
+#### GET `/api/admin/poster-winner-image/events/:eventId/photo`
+Download the announced winner?s original contender photo. Admin authentication is required.
+#### GET `/api/events/:id/contenders/:contenderId/trophies`
+Publicly returns the contender’s event trophy achievements (category, team, and season) without point values.
+
+#### GET `/api/events/all-contenders?includePast=true`
+Returns public contender details for current events, or all events when `includePast=true`. Vote counts are calculated from vote records; no point totals are returned.
+
+#### GET `/api/events/:id/contender-points-breakdown`
+Returns all event points and their breakdown for authenticated admins only. Trophy categories are identified separately from activity points.
 
 ### Superadmin Endpoints (Superadmin Auth Required)
 
@@ -313,8 +333,8 @@ Response:
 
 ## 📊 Database Schema
 
-**admin_requests** - Pending registrations  
-**admins** - Approved admin accounts  
+**admin_requests** - Pending registrations
+**admins** - Approved admin accounts
 **contenders** - Ballot participants (name, description, email, picture, sent, event_id, total_points, etc.)
 **events** - Voting events
 **vote_tables** - Voting table configurations
@@ -416,10 +436,3 @@ The tournament system is additive and does not alter the existing event/voting t
 - All admin mutations use the existing `requireAdmin` Bearer JWT boundary.
 
 The implementation currently supports `single_elimination`. Tournament registration is free. Prize information is informational metadata only; payment processing is not implemented.
-#   d y n - w e b 
- 
- #   d y n - w e b - b a c k e n d 
- 
- #   d y n - w e b - b a c k e n d 
- 
- 

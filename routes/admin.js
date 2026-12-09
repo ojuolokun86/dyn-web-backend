@@ -6,6 +6,10 @@ const { isValidEmail, isValidPassword, isValidUsername, hashPassword, comparePas
 const { uploadImage } = require('../config/multer-images');
 const { requireAdmin } = require('../middleware/auth');
 const {
+    startPosterBackgroundGeneration,
+    getPosterBackgroundGeneration,
+} = require('../services/poster-background');
+const {
     assignPendingEntriesToEvent,
     syncEntriesForContender,
     syncHallOfFameEntry,
@@ -14,6 +18,126 @@ const {
 } = require('../services/trophy-tracking');
 
 const router = express.Router();
+const posterBackgroundCooldowns = new Map();
+const POSTER_BACKGROUND_COOLDOWN_MS = 30000;
+
+function createPosterRouteError(message, statusCode = 503) {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+}
+
+async function getOfficialPosterWinner(eventId) {
+    if (!eventId || String(eventId).length > 100) {
+        throw createPosterRouteError('Choose a valid event.', 400);
+    }
+
+    const { data: event, error: eventError } = await supabase
+        .from('events')
+        .select('id, name, status, winner_id, created_at, ended_at')
+        .eq('id', eventId)
+        .maybeSingle();
+    if (eventError) throw eventError;
+    if (!event) throw createPosterRouteError('Event not found.', 404);
+    if (event.status !== 'winner_announced' || !event.winner_id) {
+        throw createPosterRouteError('The official winner must be announced before creating a winner poster.', 409);
+    }
+
+    const { data: winner, error: winnerError } = await supabase
+        .from('contenders')
+        .select('id, name, class, country, picture')
+        .eq('id', event.winner_id)
+        .eq('event_id', event.id)
+        .maybeSingle();
+    if (winnerError) throw winnerError;
+    if (!winner) throw createPosterRouteError('The announced winner could not be found in this event.', 409);
+    if (!winner.picture) {
+        throw createPosterRouteError('The announced winner does not have an original contender photograph.', 400);
+    }
+
+    let photoUrl;
+    try {
+        photoUrl = new URL(winner.picture);
+    } catch (error) {
+        throw createPosterRouteError('The winner’s original photograph must be stored as an accessible HTTPS image.', 400);
+    }
+    if (photoUrl.protocol !== 'https:' || photoUrl.username || photoUrl.password) {
+        throw createPosterRouteError('The winner’s original photograph must be stored as an accessible HTTPS image.', 400);
+    }
+
+    return {
+        event,
+        winner,
+        photoUrl: photoUrl.href
+    };
+}
+
+function getPosterImageMimeType(buffer) {
+    if (Buffer.isBuffer(buffer) && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
+    if (Buffer.isBuffer(buffer) && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    if (
+        Buffer.isBuffer(buffer) &&
+        buffer.toString('ascii', 0, 4) === 'RIFF' &&
+        buffer.toString('ascii', 8, 12) === 'WEBP'
+    ) return 'image/webp';
+    return null;
+}
+
+async function fetchOfficialWinnerPhoto(photoUrl) {
+    let supabaseHost;
+    try {
+        supabaseHost = new URL(process.env.SUPABASE_URL).hostname;
+    } catch (error) {
+        throw createPosterRouteError('Supabase photo storage is not configured.');
+    }
+
+    const url = new URL(photoUrl);
+    if (url.hostname !== supabaseHost) {
+        throw createPosterRouteError('The official winner photo must be hosted in this project’s Supabase Storage.', 400);
+    }
+
+    let response;
+    try {
+        response = await fetch(url, {
+            redirect: 'error',
+            signal: AbortSignal.timeout(15000)
+        });
+    } catch (error) {
+        throw createPosterRouteError('Could not retrieve the official winner photo from Supabase Storage.', 502);
+    }
+    if (!response.ok) {
+        throw createPosterRouteError(`Could not retrieve the official winner photo (HTTP ${response.status}).`, 502);
+    }
+
+    const maxPhotoBytes = 5 * 1024 * 1024;
+    const contentLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > maxPhotoBytes) {
+        throw createPosterRouteError('The official winner photo must be smaller than 5 MB.', 413);
+    }
+    if (!response.body) {
+        throw createPosterRouteError('Could not read the official winner photo from Supabase Storage.', 502);
+    }
+
+    const reader = response.body.getReader();
+    const chunks = [];
+    let photoBytes = 0;
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        photoBytes += value.byteLength;
+        if (photoBytes > maxPhotoBytes) {
+            await reader.cancel();
+            throw createPosterRouteError('The official winner photo must be smaller than 5 MB.', 413);
+        }
+        chunks.push(Buffer.from(value));
+    }
+
+    const photo = Buffer.concat(chunks, photoBytes);
+    if (!getPosterImageMimeType(photo)) {
+        throw createPosterRouteError('The official winner photo must be a PNG, JPEG, or WebP under 5 MB.', 400);
+    }
+    return photo;
+}
 
 function normalizePlayerName(value) {
     return String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -1710,6 +1834,78 @@ router.post('/hall-of-fame-web/upload', requireAdmin, uploadImage.single('image'
         res.json({ success: true, url: publicUrl });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+router.post('/poster-background/generations', requireAdmin, async (req, res) => {
+    const adminId = String(req.admin.id || req.admin.email || 'admin');
+    const now = Date.now();
+    const cooldownUntil = posterBackgroundCooldowns.get(adminId) || 0;
+    if (cooldownUntil > now) {
+        return res.status(429).json({
+            success: false,
+            error: `Please wait ${Math.ceil((cooldownUntil - now) / 1000)} seconds before generating another background.`
+        });
+    }
+
+    try {
+        const generation = await startPosterBackgroundGeneration();
+        posterBackgroundCooldowns.set(adminId, Date.now() + POSTER_BACKGROUND_COOLDOWN_MS);
+        res.status(202).json({ success: true, data: generation });
+    } catch (error) {
+        res.status(error.statusCode || 503).json({ success: false, error: error.message });
+    }
+});
+
+router.get('/poster-background/generations/:id', requireAdmin, async (req, res) => {
+    try {
+        const generation = await getPosterBackgroundGeneration(req.params.id);
+        res.json({ success: true, data: generation });
+    } catch (error) {
+        res.status(error.statusCode || 503).json({ success: false, error: error.message });
+    }
+});
+
+router.get('/poster-winner-image/events/:eventId', requireAdmin, async (req, res) => {
+    try {
+        const { event, winner, photoUrl } = await getOfficialPosterWinner(req.params.eventId);
+        const eventDate = new Date(event.ended_at || event.created_at || Date.now());
+        res.json({
+            success: true,
+            data: {
+                event: {
+                    id: event.id,
+                    name: event.name,
+                    year: Number.isNaN(eventDate.getTime()) ? new Date().getFullYear() : eventDate.getFullYear()
+                },
+                winner: {
+                    id: winner.id,
+                    name: winner.name,
+                    class: winner.class,
+                    country: winner.country,
+                    picture: photoUrl
+                }
+            }
+        });
+    } catch (error) {
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+});
+
+router.get('/poster-winner-image/events/:eventId/photo', requireAdmin, async (req, res) => {
+    try {
+        const { winner, photoUrl } = await getOfficialPosterWinner(req.params.eventId);
+        const photo = await fetchOfficialWinnerPhoto(photoUrl);
+        const mimeType = getPosterImageMimeType(photo);
+        const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
+        const fileName = `${winner.name || 'winner'}-original-contender-photo.${extension}`
+            .replace(/[^a-z0-9._-]+/gi, '-');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.setHeader('Content-Length', photo.length);
+        res.send(photo);
+    } catch (error) {
+        res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
 });
 
